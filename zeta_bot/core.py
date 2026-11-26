@@ -1614,7 +1614,12 @@ async def _resolve_stream_source(target_audio: audio.Audio) -> Tuple[str, str]:
         info_dict = stream_data.get("info")
         resolved_at = float(stream_data.get("resolved_at") or 0)
         # 刚完成搜索/解析时直接使用已有签名地址；排队较久后再刷新，避免链接过期。
-        if not info_dict or not info_dict.get("url") or time.time() - resolved_at > 120:
+        if (
+            not info_dict
+            or not info_dict.get("url")
+            or ytdlp.is_webpage_url(info_dict.get("url"))
+            or time.time() - resolved_at > 120
+        ):
             platform = (MediaPlatform.BILIBILI
                         if target_audio.get_download_type().name.startswith("BILIBILI") else None)
             info_result = await result_check(await _get_ytdlp_info_with_bilibili_fallback(
@@ -3888,6 +3893,7 @@ class EpisodeSelectMenu(View):
             url = entry.get("url") or entry.get("webpage_url")
         if not url:
             return None
+        entry["_zeta_deferred"] = True
         result = await result_check(
             await audio_lib_main.download_ytdlp(url, entry, self.download_type)
         )

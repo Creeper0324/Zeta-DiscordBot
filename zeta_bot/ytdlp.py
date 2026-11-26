@@ -30,7 +30,10 @@ resource_classifier = ResourceClassifier()
 
 level = "YT-DLP模块"
 BILIBILI_COOKIE_FILE = Path(__file__).resolve().parent.parent / "data" / "cookies" / "bilibili_ytdlp.txt"
-BILIBILI_UNRELIABLE_CDN_HOSTS = {"upos-sz-mirrorcosov.bilivideo.com"}
+BILIBILI_UNRELIABLE_CDN_HOSTS = {
+    "upos-sz-mirrorcosov.bilivideo.com",
+    "upos-hz-mirrorakam.akamaized.net",
+}
 BILIBILI_FALLBACK_CDN_HOSTS = (
     "upos-sz-mirrorcos.bilivideo.com",
     "upos-sz-mirror08c.bilivideo.com",
@@ -41,6 +44,14 @@ SOURCE_MAP = {
     "netease": "网易云音乐",
     "unknown": "未知来源",
 }
+
+
+def is_unreliable_bilibili_cdn_host(hostname: Optional[str]) -> bool:
+    hostname = str(hostname or "").lower()
+    return (
+        hostname in BILIBILI_UNRELIABLE_CDN_HOSTS
+        or hostname.endswith(".akamaized.net")
+    )
 
 
 def bilibili_part_number(url: str) -> Optional[int]:
@@ -103,14 +114,14 @@ def prefer_reliable_bilibili_audio(info_dict: dict, url: str) -> dict:
     if "bilibili.com" not in str(url):
         return info_dict
     selected_host = urlparse(str(info_dict.get("url") or "")).hostname
-    if selected_host not in BILIBILI_UNRELIABLE_CDN_HOSTS:
+    if not is_unreliable_bilibili_cdn_host(selected_host):
         return info_dict
 
     candidates = []
     for audio_format in info_dict.get("formats") or []:
         format_url = str(audio_format.get("url") or "")
         host = urlparse(format_url).hostname
-        if audio_format.get("vcodec") == "none" and format_url and host not in BILIBILI_UNRELIABLE_CDN_HOSTS:
+        if audio_format.get("vcodec") == "none" and format_url and not is_unreliable_bilibili_cdn_host(host):
             candidates.append(audio_format)
     if not candidates:
         return info_dict
@@ -130,7 +141,7 @@ def bilibili_audio_url_candidates(info_dict: dict, url: str) -> list[str]:
         return [primary_url] if primary_url else []
 
     parts = urlsplit(primary_url)
-    if parts.hostname not in BILIBILI_UNRELIABLE_CDN_HOSTS:
+    if not is_unreliable_bilibili_cdn_host(parts.hostname):
         return [primary_url]
 
     candidates = []
@@ -272,9 +283,29 @@ def compact_stream_info(info_dict: dict) -> dict:
     return {key: info_dict.get(key) for key in keys if info_dict.get(key) is not None}
 
 
+def is_webpage_url(url: Optional[str]) -> bool:
+    """识别歌单目录里的网页链接；它们不能直接作为FFmpeg媒体输入。"""
+    if not url:
+        return False
+    parsed = urlsplit(str(url))
+    hostname = (parsed.hostname or "").lower()
+    return (
+        hostname == "youtu.be"
+        or hostname.endswith("youtube.com")
+        or hostname.endswith("bilibili.com")
+        or hostname == "b23.tv"
+    )
+
+
 def create_stream_audio(url: str, info_dict: dict, download_type: DownloadType) -> audio.Audio:
     video_id = info_dict["id"]
     uid = construct_uid(video_id, download_type)
+    deferred = bool(info_dict.get("_zeta_deferred"))
+    compact_info = compact_stream_info(info_dict)
+    if deferred:
+        # 歌单目录的url通常是网页，不是临时CDN媒体地址。保留stream_origin，
+        # 清掉伪媒体地址并让播放器在真正轮到此曲时再解析。
+        compact_info.pop("url", None)
     new_audio = audio.Audio(
         title=info_dict["title"],
         uid=uid,
@@ -285,7 +316,7 @@ def create_stream_audio(url: str, info_dict: dict, download_type: DownloadType) 
         duration=int(info_dict.get("duration") or 0),
         stream=True,
         stream_origin=url,
-        stream_data={"info": compact_stream_info(info_dict), "resolved_at": time.time()},
+        stream_data={"info": compact_info, "resolved_at": 0 if deferred else time.time()},
     )
     if info_dict.get("thumbnail"):
         new_audio.set_cover_url(info_dict["thumbnail"])

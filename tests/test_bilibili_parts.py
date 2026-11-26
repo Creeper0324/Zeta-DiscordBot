@@ -83,6 +83,7 @@ class PartsTests(unittest.IsolatedAsyncioTestCase):
         self.get_info.assert_not_awaited()
         self.assertEqual([c.args[1]["id"] for c in self.audio_lib.download_ytdlp.await_args_list],
                          ["BV139pxeGENb_p3", "BV139pxeGENb_p1"])
+        self.assertTrue(all(c.args[1]["_zeta_deferred"] for c in self.audio_lib.download_ytdlp.await_args_list))
         self.assertTrue(all(c.args[2] is DownloadType.BILIBILI_P for c in self.audio_lib.download_ytdlp.await_args_list))
         self.audio_lib.download_bilibili.assert_not_awaited()
         self.queue.append_audios.assert_called_once()
@@ -169,6 +170,7 @@ class PartsTests(unittest.IsolatedAsyncioTestCase):
             self.audio_lib.download_ytdlp.call_args.args[0],
             "https://www.youtube.com/watch?v=abcdefghijk",
         )
+        self.assertTrue(self.audio_lib.download_ytdlp.call_args.args[1]["_zeta_deferred"])
         self.assertIs(self.audio_lib.download_ytdlp.call_args.args[2], DownloadType.YOUTUBE_PLAYLIST)
 
 

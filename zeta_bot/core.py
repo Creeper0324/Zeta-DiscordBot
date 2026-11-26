@@ -678,6 +678,8 @@ def get_voice_client_status_str(status_code: int) -> str:
 # 没有正在输出的音频，因此不需要持久化这个状态。
 _playback_states: Dict[int, dict] = {}
 _prefetched_streams: Dict[int, dict] = {}
+PLAYBACK_STALL_TIMEOUT = 20
+PLAYBACK_WATCHDOG_INTERVAL = 5
 
 
 def _new_playback_session(guild_id: int, target_audio: audio.Audio,
@@ -692,6 +694,7 @@ def _new_playback_session(guild_id: int, target_audio: audio.Audio,
         "duration": duration,
         "force_advance": False,
         "prefetch_started": False,
+        "last_progress_at": time.monotonic(),
     }
     return session_id
 
@@ -713,6 +716,7 @@ def _advance_playback_position(guild_id: int, session_id, pcm_bytes: int) -> Non
     if state is None or state.get("session_id") is not session_id:
         return
     state["position"] = float(state.get("position") or 0) + max(0, int(pcm_bytes)) / 192000.0
+    state["last_progress_at"] = time.monotonic()
     duration = int(state.get("duration") or 0)
     remaining = duration - float(state["position"])
     if duration > 20 and remaining <= 15 and not state.get("prefetch_started"):
@@ -736,6 +740,87 @@ def _request_manual_advance(guild_id: int) -> None:
     state = _playback_states.get(int(guild_id))
     if state is not None:
         state["force_advance"] = True
+
+
+async def _recover_stalled_playback(ctx: discord.ApplicationContext, session_id) -> None:
+    """终止没有输出PCM的假播放实例，并从记录位置重新建立音频管道。"""
+    state = _playback_states.get(int(ctx.guild.id))
+    if state is None or state.get("session_id") is not session_id:
+        return
+    current_guild = guild_lib.get_guild(ctx)
+    current_playlist = current_guild.get_playlist()
+    current_audio = current_playlist.get_audio(0)
+    if current_audio is None or current_audio.get_uid() != state.get("audio_uid"):
+        return
+
+    position = _playback_position(ctx.guild.id)
+    voice_client = ctx.guild.voice_client
+    if voice_client is None:
+        return
+    await console.rp(
+        f"检测到假播放，正在从 {utils.convert_duration_to_str(position)} 自动恢复："
+        f"{current_audio.get_title()}",
+        ctx.guild, message_type=utils.PrintType.WARNING, print_head=True,
+    )
+
+    # 网络流卡死时不要复用旧签名和旧预缓冲。
+    if current_audio.is_stream() and (
+        resource_classifier.handler(current_audio.get_download_type()) is DownloadHandler.YT_DLP
+    ):
+        stream_data = current_audio.get_stream_data()
+        stream_data["resolved_at"] = 0
+        current_audio.set_stream_data(stream_data)
+    _close_prefetched_stream(ctx.guild.id)
+
+    old_source = voice_client.source
+    _invalidate_playback_session(ctx.guild.id)
+    audio_lib_main.unlock_audio(f"{ctx.guild.id}_NOW_PLAYING", current_audio)
+    voice_client.stop()
+    if old_source is not None:
+        try:
+            old_source.cleanup()
+        except Exception:
+            pass
+    await asyncio.sleep(0.1)
+
+    try:
+        await play_audio(
+            ctx, current_audio, start_position=position,
+            update_playing_message=False,
+        )
+    except Exception as exception:
+        await console.on_error(exception)
+        await console.rp(
+            f"假播放自动恢复失败，跳过：{current_audio.get_title()}",
+            ctx.guild, message_type=utils.PrintType.ERROR, print_head=True,
+        )
+        await play_next(ctx, force_advance=True)
+        return
+    await console.rp(f"假播放已自动恢复：{current_audio.get_title()}", ctx.guild)
+
+
+async def _playback_watchdog(ctx: discord.ApplicationContext, session_id) -> None:
+    """不依赖音频读取线程检测“is_playing但PCM不再前进”。"""
+    while True:
+        await asyncio.sleep(PLAYBACK_WATCHDOG_INTERVAL)
+        state = _playback_states.get(int(ctx.guild.id))
+        if state is None or state.get("session_id") is not session_id:
+            return
+        voice_client = ctx.guild.voice_client
+        if voice_client is None:
+            return
+        if voice_client.is_paused():
+            state["last_progress_at"] = time.monotonic()
+            continue
+        if not voice_client.is_playing():
+            return
+        stalled_for = time.monotonic() - float(
+            state.get("last_progress_at") or time.monotonic()
+        )
+        if stalled_for < PLAYBACK_STALL_TIMEOUT:
+            continue
+        await _recover_stalled_playback(ctx, session_id)
+        return
 
 
 class _PositionTrackingAudioSource(discord.AudioSource):
@@ -1849,6 +1934,7 @@ async def play_audio(ctx: discord.ApplicationContext, target_audio: audio.Audio,
             ctx.guild.id, target_audio, start_position, paused=start_paused,
         )
         _playback_states[int(ctx.guild.id)]["ctx"] = ctx
+        asyncio.create_task(_playback_watchdog(ctx, session_id))
 
         def after_playback(_error):
             if buffered_stream is not None:

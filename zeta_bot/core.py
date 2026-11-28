@@ -9,7 +9,9 @@ import requests
 import platform
 import random
 import shlex
+import threading
 import time
+from collections import deque
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
@@ -678,8 +680,8 @@ def get_voice_client_status_str(status_code: int) -> str:
 # 没有正在输出的音频，因此不需要持久化这个状态。
 _playback_states: Dict[int, dict] = {}
 _prefetched_streams: Dict[int, dict] = {}
-PLAYBACK_STALL_TIMEOUT = 20
-PLAYBACK_WATCHDOG_INTERVAL = 5
+PLAYBACK_STALL_TIMEOUT = 12
+PLAYBACK_WATCHDOG_INTERVAL = 3
 
 
 def _new_playback_session(guild_id: int, target_audio: audio.Audio,
@@ -1585,9 +1587,12 @@ def _ffmpeg_stream_before_options(headers: Optional[dict] = None) -> str:
     return shlex.join(arguments)
 
 
-STREAM_PREBUFFER_BYTES = 1024 * 1024
+STREAM_PREBUFFER_BYTES = 2 * 1024 * 1024
+STREAM_BUFFER_LIMIT = 8 * 1024 * 1024
+STREAM_CHUNK_BYTES = 64 * 1024
+STREAM_RECONNECT_ATTEMPTS = 4
 STREAM_CONNECT_TIMEOUT = 10
-STREAM_READ_TIMEOUT = 20
+STREAM_READ_TIMEOUT = 8
 
 
 def _safe_stream_headers(headers: Optional[dict] = None) -> dict:
@@ -1603,31 +1608,173 @@ def _safe_stream_headers(headers: Optional[dict] = None) -> dict:
 
 
 class _PrebufferedHTTPStream(io.RawIOBase):
-    """先消费内存前缀，再从HTTP响应继续读取的FFmpeg管道输入。"""
+    """在后台持续下载的有界滚动缓冲，并在CDN短暂断流时用Range续传。"""
 
-    def __init__(self, response: requests.Response, prefix: bytes):
+    def __init__(self, response: requests.Response, prefix: bytes,
+                 source: Optional[str] = None, headers: Optional[dict] = None,
+                 buffer_limit: int = STREAM_BUFFER_LIMIT):
         super().__init__()
         self._response = response
-        self._prefix = io.BytesIO(prefix)
+        self._source = source
+        self._headers = _safe_stream_headers(headers)
+        self._buffer_limit = max(int(buffer_limit), len(prefix), STREAM_CHUNK_BYTES)
+        self._chunks = deque()
+        self._buffered_bytes = 0
+        self._downloaded_bytes = len(prefix)
+        self._expected_bytes = self._response_total_length(response)
+        self._condition = threading.Condition()
+        self._finished = False
+        self._stopping = False
+        self._error = None
+        if prefix:
+            self._chunks.append(prefix)
+            self._buffered_bytes = len(prefix)
+        self._producer = threading.Thread(
+            target=self._fill_buffer,
+            daemon=True,
+            name=f"zeta-stream-buffer:{id(self):x}",
+        )
+        self._producer.start()
+
+    @staticmethod
+    def _response_total_length(response: requests.Response) -> Optional[int]:
+        headers = getattr(response, "headers", {}) or {}
+        content_range = str(headers.get("Content-Range") or "")
+        if "/" in content_range:
+            total = content_range.rsplit("/", 1)[-1]
+            if total.isdigit():
+                return int(total)
+        length = str(headers.get("Content-Length") or "")
+        status_code = int(getattr(response, "status_code", 200) or 200)
+        if length.isdigit() and status_code == 200:
+            return int(length)
+        return None
+
+    def _mark_finished(self, error: Optional[BaseException] = None) -> None:
+        with self._condition:
+            self._error = error
+            self._finished = True
+            self._condition.notify_all()
+
+    def _reconnect(self, attempt: int) -> requests.Response:
+        if not self._source:
+            raise RuntimeError("媒体流断开且无法续传")
+        if attempt > 1:
+            time.sleep(min(attempt - 1, 3))
+        headers = dict(self._headers)
+        headers["Range"] = f"bytes={self._downloaded_bytes}-"
+        response = requests.get(
+            self._source,
+            headers=headers,
+            stream=True,
+            timeout=(STREAM_CONNECT_TIMEOUT, STREAM_READ_TIMEOUT),
+        )
+        try:
+            response.raise_for_status()
+            if self._downloaded_bytes and int(getattr(response, "status_code", 0) or 0) != 206:
+                raise RuntimeError("媒体服务器不支持断点续传")
+            total = self._response_total_length(response)
+            if total is not None:
+                self._expected_bytes = total
+            return response
+        except Exception:
+            response.close()
+            raise
+
+    def _fill_buffer(self) -> None:
+        response = self._response
+        reconnect_attempt = 0
+        while True:
+            with self._condition:
+                while (
+                    not self._stopping
+                    and self._buffered_bytes >= self._buffer_limit
+                ):
+                    self._condition.wait()
+                if self._stopping:
+                    return
+            try:
+                chunk = response.raw.read(STREAM_CHUNK_BYTES)
+                if not chunk:
+                    if (
+                        self._expected_bytes is not None
+                        and self._downloaded_bytes < self._expected_bytes
+                    ):
+                        raise EOFError("媒体流提前断开")
+                    self._mark_finished()
+                    return
+                reconnect_attempt = 0
+                with self._condition:
+                    self._chunks.append(chunk)
+                    self._buffered_bytes += len(chunk)
+                    self._downloaded_bytes += len(chunk)
+                    self._condition.notify_all()
+            except Exception as exception:
+                response.close()
+                if self._stopping:
+                    return
+                reconnect_attempt += 1
+                if reconnect_attempt > STREAM_RECONNECT_ATTEMPTS:
+                    self._mark_finished(exception)
+                    return
+                try:
+                    response = self._reconnect(reconnect_attempt)
+                    self._response = response
+                except Exception as reconnect_error:
+                    if reconnect_attempt >= STREAM_RECONNECT_ATTEMPTS:
+                        self._mark_finished(reconnect_error)
+                        return
 
     def readable(self) -> bool:
         return True
+
+    def _take_buffered(self, size: int) -> bytes:
+        result = bytearray()
+        while self._chunks and len(result) < size:
+            chunk = self._chunks.popleft()
+            needed = size - len(result)
+            result.extend(chunk[:needed])
+            if len(chunk) > needed:
+                self._chunks.appendleft(chunk[needed:])
+            self._buffered_bytes -= min(len(chunk), needed)
+        self._condition.notify_all()
+        return bytes(result)
 
     def read(self, size: int = -1) -> bytes:
         if self.closed:
             return b""
         if size is None or size < 0:
-            prefix = self._prefix.read()
-            return prefix + self._response.raw.read()
+            result = bytearray()
+            while True:
+                with self._condition:
+                    while not self._chunks and not self._finished and not self._stopping:
+                        self._condition.wait()
+                    if self._chunks:
+                        result.extend(self._take_buffered(self._buffered_bytes))
+                        continue
+                    if self._error is not None:
+                        raise self._error
+                    return bytes(result)
 
-        prefix = self._prefix.read(size)
-        remaining = size - len(prefix)
-        if remaining <= 0:
-            return prefix
-        return prefix + self._response.raw.read(remaining)
+        requested = max(1, int(size))
+        with self._condition:
+            while (
+                self._buffered_bytes < requested
+                and not self._finished
+                and not self._stopping
+            ):
+                self._condition.wait()
+            if self._buffered_bytes:
+                return self._take_buffered(min(requested, self._buffered_bytes))
+            if self._error is not None:
+                raise self._error
+            return b""
 
     def close(self) -> None:
         if not self.closed:
+            with self._condition:
+                self._stopping = True
+                self._condition.notify_all()
             self._response.close()
         super().close()
 
@@ -1648,7 +1795,9 @@ async def _open_prebuffered_http_stream(source: str, headers: Optional[dict] = N
             prefix = response.raw.read(max(1, int(prebuffer_bytes)))
             if not prefix:
                 raise RuntimeError("媒体源没有返回音频数据")
-            return _PrebufferedHTTPStream(response, prefix)
+            return _PrebufferedHTTPStream(
+                response, prefix, source=source, headers=headers,
+            )
         except Exception:
             response.close()
             raise

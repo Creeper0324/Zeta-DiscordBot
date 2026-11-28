@@ -2,7 +2,10 @@
 import ast
 import asyncio
 import io
+import threading
+import time
 import unittest
+from collections import deque
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional
@@ -10,9 +13,11 @@ from unittest.mock import Mock, patch
 
 
 class FakeResponse:
-    def __init__(self, payload: bytes):
+    def __init__(self, payload: bytes, *, status_code=200, headers=None):
         self.raw = io.BytesIO(payload)
         self.closed = False
+        self.status_code = status_code
+        self.headers = headers or {"Content-Length": str(len(payload))}
 
     def raise_for_status(self):
         return None
@@ -37,10 +42,16 @@ class StreamPrebufferTests(unittest.IsolatedAsyncioTestCase):
             "Optional": Optional,
             "io": io,
             "asyncio": asyncio,
+            "threading": threading,
+            "time": time,
+            "deque": deque,
             "requests": cls.requests,
             "STREAM_PREBUFFER_BYTES": 1024 * 1024,
+            "STREAM_BUFFER_LIMIT": 8 * 1024 * 1024,
+            "STREAM_CHUNK_BYTES": 64 * 1024,
+            "STREAM_RECONNECT_ATTEMPTS": 4,
             "STREAM_CONNECT_TIMEOUT": 10,
-            "STREAM_READ_TIMEOUT": 20,
+            "STREAM_READ_TIMEOUT": 8,
         }
         exec(compile(ast.Module(body=nodes, type_ignores=[]), "zeta_bot/core.py", "exec"), cls.ns)
 
@@ -57,13 +68,30 @@ class StreamPrebufferTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Authorization", result)
 
     def test_buffered_stream_preserves_byte_order_and_closes_response(self):
-        response = FakeResponse(b"tail")
+        response = FakeResponse(b"tail", headers={"Content-Length": "8"})
         stream = self.ns["_PrebufferedHTTPStream"](response, b"head")
         self.assertEqual(stream.read(2), b"he")
         self.assertEqual(stream.read(4), b"adta")
         self.assertEqual(stream.read(), b"il")
         stream.close()
         self.assertTrue(response.closed)
+
+    def test_background_buffer_reconnects_with_range_after_early_eof(self):
+        first = FakeResponse(b"cd", headers={"Content-Length": "8"})
+        resumed = FakeResponse(
+            b"efgh", status_code=206,
+            headers={"Content-Range": "bytes 4-7/8", "Content-Length": "4"},
+        )
+        self.requests.get.reset_mock()
+        self.requests.get.return_value = resumed
+        stream = self.ns["_PrebufferedHTTPStream"](
+            first, b"ab", source="https://cdn.example/audio",
+        )
+
+        self.assertEqual(stream.read(), b"abcdefgh")
+        _, kwargs = self.requests.get.call_args
+        self.assertEqual(kwargs["headers"]["Range"], "bytes=4-")
+        stream.close()
 
     async def test_open_stream_prefetches_without_blocking_event_loop(self):
         response = FakeResponse(b"abcdefgh")
